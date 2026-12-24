@@ -40,7 +40,9 @@ def extract(text, field):
 
 def requested_field(terms):
     """Leave literal searches (e.g. 'platform 9') to normal OCR matching."""
-    labels = terms & {"platform", "gate", "track", "destination"}
+    plurals = {"platforms", "gates", "tracks", "destinations"}
+    normalized = {term[:-1] if term in plurals else term for term in terms}
+    labels = normalized & {"platform", "gate", "track", "destination"}
     modifiers = {
         "frame",
         "frames",
@@ -57,6 +59,6 @@ def requested_field(terms):
         "appear",
         "appears",
     }
-    if len(labels) == 1 and not terms - labels - modifiers:
+    if len(labels) == 1 and not normalized - labels - modifiers:
         return next(iter(labels))
     return None

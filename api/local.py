@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 from fields import COMPARISON, extract, requested_field
-from media import WINDOW
+from media import STEP, WINDOW
 
 KINDS = {
     "video": r"videos?|clips?|footage|mp4|webm",
@@ -137,12 +137,62 @@ def terms_for(q):
     quoted = re.findall(r'["“]([^"”]+)["”]', q)
     if quoted:
         return set(re.findall(r"\w+", " ".join(quoted)))
-    return set(re.findall(r"\w+", CLOCK.sub("", q))) - FILLER
+    cleaned = re.sub(r"['’]s\b", "", CLOCK.sub("", q))
+    return set(re.findall(r"\w+", cleaned)) - FILLER
 
 
 OCCURRENCE = re.compile(
-    r"\b(first|last)\b(?=.*\b(?:appear|appears|appeared|seen|shown|displayed|occurrence)\b)|\b(first|last)\s+time\b"
+    r"\b(?P<before>first|last)\b(?=.*\b(?:appear|appears|appeared|seen|shown|displayed|occurrence)\b)"
+    r"|\b(?:appear|appears|appeared|seen|shown|displayed)\s+(?P<after>first|last)\b"
+    r"|\b(?P<time>first|last)\s+time\b"
 )
+DURATION_TERMS = {
+    "duration",
+    "length",
+    "long",
+    "total",
+    "full",
+    "entire",
+    "runtime",
+    "run",
+    "seconds",
+    "minutes",
+}
+PEAK_TERMS = {
+    "loud",
+    "loudest",
+    "louder",
+    "highest",
+    "peak",
+    "volume",
+    "level",
+    "levels",
+    "sound",
+    "sounds",
+    "noise",
+    "decibel",
+    "decibels",
+    "dbfs",
+    "power",
+    "energy",
+    "overall",
+    "max",
+    "maximum",
+    "window",
+    "moment",
+    "moments",
+    "part",
+    "section",
+    "point",
+    "clip",
+    "recording",
+    "track",
+    "soundtrack",
+}
+
+
+def occurrence_direction(match):
+    return next((group for group in match.groups() if group), None)
 
 
 def moments(f, q):
@@ -160,7 +210,12 @@ def moments(f, q):
         if re.search(r"\bbefore\b", q):
             return [r for r in rows if r["t"] < second][-1:]
         if re.search(r"\bafter\b", q):
-            return [r for r in rows if r["t"] > second][:1]
+            # Walk by sampling step so deduplicated static frames stay observable.
+            next_t = (int(second // STEP) + 1) * STEP
+            if next_t >= end:
+                return []
+            candidates = [r for r in rows if r["t"] <= next_t]
+            return [{**candidates[-1], "t": next_t}] if candidates else []
         return [r for r in rows if r["t"] <= second][-1:]
     if OCCURRENCE.search(q):
         # Match the content before choosing its first or last appearance.
@@ -177,24 +232,16 @@ def moments(f, q):
 def measurements(files, intent, q):
     if intent == "duration":
         # Container metadata cannot measure an event within a recording.
-        if terms_for(q) - {
-            "duration",
-            "length",
-            "long",
-            "total",
-            "full",
-            "entire",
-            "runtime",
-            "run",
-            "seconds",
-            "minutes",
-        }:
+        if terms_for(q) - DURATION_TERMS:
             return []
         return [
             (f, {"t": 0}, f"File duration: {f['duration']:g} seconds.")
             for f in files
             if f.get("duration")
         ]
+    # Whole-track audio power cannot isolate a named sound event.
+    if terms_for(q) - PEAK_TERMS:
+        return []
     rows = [(f, r) for f in files for r in f["rows"] if "db" in r]
     if rows and re.search(r"loudest|highest|louder", q):
         top = max(r["db"] for _, r in rows)
@@ -235,7 +282,7 @@ def visual_matches(files, intent, q):
     results = []
     for f in files:
         rows = moments(f, q)
-        if occurrence and occurrence[0].startswith("last"):
+        if occurrence and occurrence_direction(occurrence) == "last":
             rows = rows[::-1]
         for r in rows:
             text = normalize(r["text"])

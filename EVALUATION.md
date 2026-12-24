@@ -53,4 +53,4 @@ Use a new project name for another clean run. The browser test imports samples a
 
 For a live cloud check, use a key you control and the example ticket only. Choose OpenAI, ask what destination is printed, review the transfer dialog and approve once if appropriate. Check the answer against the ticket citation. This can incur charges.
 
-Regression coverage also checks before/after timestamps, first appearances, event-duration abstention, printed fields and comparisons between a ticket and video frames.
+Regression coverage also checks before/after timestamps across deduplicated static frames, first and last appearances, possessives/contractions, event-duration and event-specific peak abstention, printed fields, and singular/plural comparisons between a ticket and video frames.

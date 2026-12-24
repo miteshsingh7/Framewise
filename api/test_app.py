@@ -367,29 +367,41 @@ def test_time_boundaries_and_event_duration(client):
 
     for question, expected, at in [
         ("What color is the video before 00:04?", "green", 0),
+        ("What color is the video after 00:00?", "green", 2),
         ("What color is the video at 00:04?", "red", 4),
         ("What color is the video after 00:02?", "red", 4),
+        ("What color is the video after 00:04?", "red", 6),
         ("When does platform 7 first appear?", "Platform 7", 4),
+        ("When does platform 4 appear last?", "Platform 4", 0),
     ]:
         result = ask(question, "video")
-        assert expected in result["answer"], result
-        assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], at)]
+        assert expected in result["answer"], (question, result)
+        assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], at)], (
+            question,
+            result,
+        )
     for question in [
         "What color is the video before 00:00?",
+        "What color is the video after 00:06?",
         "What color is the video after 00:08?",
         "What color is the video between 00:02 and 00:06?",
     ]:
-        assert ask(question, "video")["status"] == "unknown"
+        assert ask(question, "video")["status"] == "unknown", question
     assert (
         "Platform 4" in ask("What platform is shown on the ticket?", "image")["answer"]
     )
     assert "8 seconds" in ask("How long is the recording?", "audio")["answer"]
+    assert "8 seconds" in ask("What is the video's duration?", "video")["answer"]
+    assert "red" in ask("What is the video's color at the end?", "video")["answer"]
+    assert "2s" in ask("When is the loudest part?", "audio")["answer"]
     for question in [
         "How long does the horn last?",
         "What is the duration of the speech?",
+        "When is the horn loudest?",
+        "When is the dog barking loudest?",
     ]:
         result = ask(question, "audio")
-        assert result["status"] == "unknown" and not result["refs"]
+        assert result["status"] == "unknown" and not result["refs"], (question, result)
 
 
 def test_printed_fields_and_comparison(client):
@@ -425,6 +437,16 @@ def test_printed_fields_and_comparison(client):
         }
     result = ask("When does platform 7 first appear?")
     assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], 4)]
+    result = ask("When does platform 4 appear last?")
+    assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], 0)]
+    result = ask("What is the ticket's platform?")
+    assert "Platform 4" in result["answer"]
+    assert [r["id"] for r in result["refs"]] == [ids["image"]]
+    result = ask("What's the destination?")
+    assert "Brighton" in result["answer"] and "Likely" in result["answer"]
+    result = ask("Are the platforms the same?")
+    assert "differ" in result["answer"]
+    assert {r["id"] for r in result["refs"]} == {ids["image"], ids["video"]}
     assert ask("Which files show platform 9?")["status"] == "unknown"
 
 
