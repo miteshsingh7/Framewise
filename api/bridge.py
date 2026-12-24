@@ -12,7 +12,10 @@ client = httpx.Client(
 @server.tool()
 def list_media() -> list[dict]:
     """List local indexed sources and their IDs."""
-    return client.get("/state").raise_for_status().json()["files"]
+    return [
+        {key: f[key] for key in ("id", "name", "kind", "duration")}
+        for f in client.get("/state").raise_for_status().json()["files"]
+    ]
 
 
 @server.tool()

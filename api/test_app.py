@@ -1,11 +1,13 @@
 import time
 import uuid
-from statistics import median
 from pathlib import Path
-from fastapi.testclient import TestClient
+from statistics import median
+
 import pytest
-import main
+from fastapi.testclient import TestClient
+
 import agent
+import main
 
 
 @pytest.fixture
@@ -26,7 +28,9 @@ def client(monkeypatch, tmp_path):
 
 def test_benchmark(client):
     start = time.perf_counter()
-    paths = sorted(Path("/samples").glob("*.*"))
+    paths = sorted(
+        p for p in Path("/samples").iterdir() if p.suffix in {".wav", ".png", ".mp4"}
+    )
     r = client.post(
         "/upload", files=[("files", (p.name, p.read_bytes())) for p in paths]
     )
@@ -138,9 +142,10 @@ def test_clear(client):
 
 def test_cloud_evidence(client, monkeypatch):
     """Exercise SDK serialization and structured output with an in-memory transport."""
-    import openai
-    import httpx
     import json
+
+    import httpx
+    import openai
 
     calls = []
     indices = [1, 2]
@@ -191,10 +196,15 @@ def test_cloud_evidence(client, monkeypatch):
             ),
         )
 
-    sdk = openai.OpenAI(
-        api_key="mock", http_client=httpx.Client(transport=httpx.MockTransport(respond))
-    )
-    monkeypatch.setattr(openai, "OpenAI", lambda **kw: sdk)
+    openai_client = openai.OpenAI
+
+    def mocked_client(**kwargs):
+        return openai_client(
+            api_key="mock",
+            http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+        )
+
+    monkeypatch.setattr(openai, "OpenAI", mocked_client)
     monkeypatch.setenv("OPENAI_API_KEY", "mock")
     ids = [f["id"] for f in client.post("/examples").json() if f["kind"] != "video"]
     body = dict(question="Compare these.", ids=ids, cloud=True)
@@ -212,3 +222,133 @@ def test_cloud_evidence(client, monkeypatch):
     assert {r["t"] for r in result["refs"]} == {2, None}
     indices.append(99)
     assert approved()["status"] == "unknown"
+
+
+def test_conversation(client):
+    files = client.post("/examples").json()
+    ids = {f["kind"]: f["id"] for f in files}
+    assert next(f for f in files if f["kind"] == "video")["duration"] == 8
+    assert len(next(f for f in files if f["kind"] == "audio")["waveform"]) == 128
+
+    def ask(q):
+        return (
+            client.post("/ask", json={"ids": list(ids.values()), "question": q})
+            .raise_for_status()
+            .json()
+        )
+
+    assert "red" in ask("What color is the video at the end?")["answer"]
+    assert "green" in ask("And at the beginning?")["answer"]
+    assert "Platform 7" in ask("What happens at 00:04?")["answer"]
+    assert "8 seconds" in ask("How long is the video?")["answer"]
+    assert "8 seconds" in ask("What about the audio?")["answer"]
+    assert [r["id"] for r in ask("What does the ticket say?")["refs"]] == [ids["image"]]
+    for q in (
+        "Which files say London?",
+        "What color is the car in the image?",
+        "Which files show platform 9?",
+        "What is visible at 00:08?",
+    ):
+        result = ask(q)
+        assert result["status"] == "unknown" and not result["refs"], result
+    result = ask("Which files show platform 7?")
+    assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], 4)]
+
+
+def test_mixed_batch(client):
+    files = [
+        ("files", ("bad.jpg", b"junk")),
+        ("files", ("good.wav", Path("/samples/Platform.wav").read_bytes())),
+    ]
+    res = client.post("/upload", files=files)
+    assert res.status_code == 422 and "Imported 1 of 2" in res.json()["detail"]
+    assert len(client.get("/state").json()["files"]) == 1
+    assert client.post("/ask", json={"ids": [], "question": "   "}).status_code == 422
+
+
+def test_approval_revision(client):
+    body = {"question": "Clear chat", "ids": []}
+    token = client.post("/ask", json=body).json()["token"]
+    client.post("/ask", json={"question": "Hello", "ids": []})
+    assert client.post("/ask", json=dict(body, token=token)).status_code == 409
+    assert len(client.get("/state").json()["history"]) == 1
+
+
+def test_cloud_frame_selection():
+    frames = [dict(t=i * 2) for i in range(30)]
+    assert dict(t=32) in agent.choose_frames(frames, "What changes at 00:33?")
+    assert len(agent.choose_frames(frames, "Compare")) == 6
+
+
+def test_context_scopes(client):
+    main.db.turns.insert_many(
+        [
+            {"question": "older", "refs": [{"id": "public"}], "sources": ["public"]},
+            {
+                "question": "private conversation",
+                "refs": [{"id": "public"}],
+                "sources": ["public", "private"],
+            },
+            {
+                "question": "another source",
+                "refs": [{"id": "private"}],
+                "sources": ["private"],
+            },
+        ]
+    )
+    q = main.Query(question="Follow up", ids=["public"], cloud=True)
+    assert [h["question"] for h in main.context_for(q)] == ["older"]
+
+
+def test_unavailable_redis(client, monkeypatch):
+    def offline(*args):
+        raise main.redis.ConnectionError("test")
+
+    monkeypatch.setattr(main.cache, "get", offline)
+    monkeypatch.setattr(main.cache, "setex", offline)
+    assert client.post("/ask", json={"ids": [], "question": "What?"}).status_code == 200
+    assert (
+        client.post("/ask", json={"ids": [], "question": "Clear chat"}).status_code
+        == 503
+    )
+    assert len(client.get("/state").json()["history"]) == 1
+
+
+def test_missing_media_reimport(client):
+    data = Path("/samples/Platform.wav").read_bytes()
+
+    def add():
+        return client.post("/upload", files={"files": ("example.wav", data)}).json()[0]
+
+    fid = add()["id"]
+    path = main.ROOT / fid / "original"
+    path.unlink()
+    assert client.get("/media/" + fid).status_code == 404
+    assert add()["id"] == fid
+    assert path.read_bytes() == data
+    assert len(client.get("/state").json()["files"]) == 1
+
+
+def test_no_approval_for_cloud_without_input(client, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "mock")
+    result = client.post(
+        "/ask", json={"ids": [], "question": "What?", "cloud": True}
+    ).json()
+    assert result["status"] == "clarify" and "token" not in result
+
+
+def test_upgrade_missing_video_metadata(client):
+    # Workspaces created before the duration field have neither size nor until.
+    data = Path("/samples/Departures.mp4").read_bytes()
+    folder = main.ROOT / "legacy"
+    folder.mkdir()
+    (folder / "original").write_bytes(data)
+    main.db.files.insert_one(
+        {"id": "legacy", "name": "old.mp4", "kind": "video", "rows": []}
+    )
+    main.initialize()
+    main.initialize()
+    upgraded = main.db.files.find_one({"id": "legacy"})
+    assert upgraded["until"] == upgraded["duration"] == 8
+    assert upgraded["size"] == len(data)
+    assert (folder / "original").read_bytes() == data

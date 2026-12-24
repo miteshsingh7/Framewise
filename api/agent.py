@@ -1,13 +1,14 @@
 import base64
 import json
 import os
-import re
 from pathlib import Path
 from typing import TypedDict
 
-from langgraph.graph import StateGraph, START, END
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
-from media import decode
+
+from local import ref, search, timestamp
+from media import WINDOW, decode
 
 ROOT = Path(os.getenv("MEDIA_DIR", "/data"))
 
@@ -48,153 +49,11 @@ def decide(s):
         "what about it",
     ):
         return {"route": "clarify"}
+    if s["cloud"] and timestamp(q) is not None and timestamp(q) >= WINDOW:
+        return {"route": "unknown"}
     if s["cloud"]:
         return {"route": "model" if s["approved"] else "confirm"}
     return {"route": "search"}
-
-
-def ref(f, r):
-    return dict(id=f["id"], name=f["name"], t=None if f["kind"] == "image" else r["t"])
-
-
-def search(s):
-    q = s["question"].lower()
-    files = s["files"]
-    kinds = [
-        kind
-        for kind, pattern in [
-            ("video", r"\b(videos?|clip|footage|mp4)\b"),
-            ("image", r"\b(images?|photo|picture|png|jpg)\b"),
-            ("audio", r"\b(audio|wav|recording)\b"),
-        ]
-        if re.search(pattern, q)
-    ]
-    named = [f for f in files if f["name"].lower() in q]
-    if named:
-        files = named
-    elif kinds:
-        files = [f for f in files if f["kind"] in kinds]
-    previous = next((h for h in reversed(s["history"]) if h["refs"]), None)
-    follow = re.search(
-        r"\b(it|its|that|then|there|after|later|earlier|end|before|same|and|about)\b", q
-    )
-    if (
-        previous
-        and follow
-        and not kinds
-        and not named
-        and not re.search("all|both|across", q)
-    ):
-        files = [f for f in files if any(r["id"] == f["id"] for r in previous["refs"])]
-    if (
-        previous
-        and follow
-        and not re.search(r"colou?r|loud|peak|text|read|say|platform|sound|change", q)
-    ):
-        q += " " + previous["question"].lower()
-    audio = re.search(r"loud|peak|volume|decibel|duration|how long|sound level", q)
-    colors = re.search("colou?r|background", q)
-    read = re.search(
-        r"\b(text|words?|read|says?|written|sign|platform|destination|display|ticket|compare|change[sd]?|summari[sz]e|describe|different|difference|number)\b",
-        q,
-    )
-    rows = [(f, r) for f in files for r in f["rows"] if ("db" in r) == bool(audio)]
-    tokens = set(re.findall(r"\w+", q)) - set(
-        "which where what does when with from show there file this that have contain appears about time".split()
-    )
-
-    def score(pair):
-        r = pair[1]
-        return len(
-            {w for w in tokens if len(w) > 2 or w.isdigit()}
-            & set(
-                re.findall(r"\w+", r.get("text", "").lower() + " " + r.get("color", ""))
-            )
-        )
-
-    if not (audio or read or colors):
-        rows = sorted(filter(score, rows), key=score, reverse=True)
-    if not rows:
-        return {"route": "unknown"}
-    if audio and re.search("loudest|highest", q):
-        rows = [max(rows, key=lambda p: p[1]["db"])]
-    instant = re.search(r"\b(?:(\d+):([0-5]\d)|(\d+)\s*(?:s|seconds?))\b", q)
-    if not audio:
-        if instant:
-            second = (
-                int(instant[3] or 0) + 60 * int(instant[1] or 0) + int(instant[2] or 0)
-            )
-            rows = [
-                (f, r)
-                for f, r in rows
-                if f["kind"] == "video" and r["t"] <= second < f.get("until", 60)
-            ]
-            rows = [
-                p
-                for p in rows
-                if p[1]["t"] == max(r["t"] for f, r in rows if f == p[0])
-            ]
-        elif re.search(r"\b(last|end|later|finally|final|after)\b", q):
-            rows = [
-                p
-                for p in rows
-                if p[1]["t"] == max(r["t"] for f, r in rows if f == p[0])
-            ]
-        elif re.search(r"\b(first|start|beginning|earlier|before)\b", q):
-            rows = [p for p in rows if p[1]["t"] == 0]
-        elif re.search(r"\bwhen\b|which file", q) and any(map(score, rows)):
-            best = max(map(score, rows))
-            rows = [p for p in rows if score(p) == best]
-        if "change" in q and len(rows) > 1 and len(files) == 1:
-            rows = rows[:2]
-    lines, refs = [], []
-    for f, r in rows[:12]:
-        if audio:
-            if r["db"] <= -99:
-                detail = "The analyzed audio is silent."
-            else:
-                detail = (
-                    f"The loudest half-second starts at {r['t']:g}s ({r['db']} dBFS)."
-                )
-            detail += f" Analyzed {r['duration']:g}s of audio."
-        elif colors:
-            detail = f"The dominant color is {r['color']}."
-        elif r["text"]:
-            detail = f"“{r['text']}”"
-        elif read:
-            continue
-        else:
-            detail = f"The dominant color is {r['color']}."
-        refs.append(ref(f, r))
-        label = f["name"] + (
-            f" · {r['t']:g}s" if f["kind"] == "video" and not audio else ""
-        )
-        lines.append(f"{label}  —  {detail}")
-    if not lines:
-        return {"route": "unknown"}
-    if (
-        "change" in q
-        and len(refs) == 2
-        and refs[0]["id"] == refs[1]["id"]
-        and not colors
-    ):
-        from difflib import SequenceMatcher
-
-        first, second = (r["text"].split() for _, r in rows[:2])
-        changes = [
-            (first[i:j], second[a:b])
-            for tag, i, j, a, b in SequenceMatcher(None, first, second).get_opcodes()
-            if tag == "replace" and "".join(first[i:j]) != "".join(second[a:b])
-        ]
-        if changes:
-            before, after = changes[-1]
-            lines.insert(
-                0,
-                f"At {refs[1]['t']}s, “{' '.join(before)}” changes to “{' '.join(after)}”.",
-            )
-    if len(rows) > 12:
-        lines.append("Showing the first 12 matches.")
-    return {**reply("\n".join(lines), refs), "route": "done"}
 
 
 class Grounded(BaseModel):
@@ -205,15 +64,27 @@ class Grounded(BaseModel):
 def model(s):
     from openai import OpenAI
 
-    client = OpenAI(timeout=45, max_retries=0)
+    with OpenAI(timeout=45, max_retries=0) as client:
+        return grounded_answer(s, client)
+
+
+def choose_frames(frames, question):
+    if len(frames) <= 6:
+        return frames
+    target = timestamp(question)
+    if target is not None:
+        center = max((i for i, r in enumerate(frames) if r["t"] <= target), default=0)
+        start = max(0, min(center - 2, len(frames) - 6))
+        return frames[start : start + 6]
+    return [frames[round(i * (len(frames) - 1) / 5)] for i in range(6)]
+
+
+def grounded_answer(s, client):
     parts, refs = [], []
     for f in s["files"]:
         folder = ROOT / f["id"]
         frames = [r for r in f["rows"] if "frame" in r]
-        for i in sorted(
-            {round(j * (len(frames) - 1) / 5) for j in range(6)} if frames else set()
-        ):
-            r = frames[i]
+        for r in choose_frames(frames, s["question"].lower()):
             refs.append(ref(f, r))
             encoded = base64.b64encode((folder / r["frame"]).read_bytes()).decode()
             parts.extend(
@@ -249,12 +120,18 @@ def model(s):
                 timestamp_granularities=["segment"],
             )
             for seg in transcript.segments or []:
+                if not seg.text.strip() or not 0 <= seg.start < min(
+                    f.get("duration") or WINDOW, WINDOW
+                ):
+                    continue
                 refs.append(ref(f, {"t": seg.start}))
                 parts.append(
                     dict(
                         type="text", text=f"Evidence {len(refs)} {refs[-1]} {seg.text}"
                     )
                 )
+    if not refs:
+        return unknown(s)
     context = [(h["question"], h["answer"]) for h in s["history"][-3:]]
     parts.append(
         dict(
@@ -279,6 +156,7 @@ def model(s):
     )
     if (
         not result
+        or not result.answer.strip()
         or not result.evidence
         or any(i < 1 or i > len(refs) for i in result.evidence)
     ):
@@ -288,7 +166,7 @@ def model(s):
 
 def unknown(s):
     return reply(
-        "I couldn’t verify that from the selected evidence. Try a question about visible text, dominant colors or peak audio levels.",
+        "I couldn’t verify that from the selected files.",
         status="unknown",
     )
 
@@ -311,21 +189,23 @@ graph.add_node("model", model)
 graph.add_node(
     "confirm",
     lambda s: reply(
-        "Send the question, last three exchanges, filenames, up to six frames per file and the first minute of audio to OpenAI for this answer? API charges may apply.",
+        "Send the question, up to three relevant exchanges, filenames, up to six frames per file and the first minute of audio to OpenAI for this answer? API charges may apply.",
         status="approval",
     ),
 )
 graph.add_node(
     "clarify",
     lambda s: reply(
-        "Which source or detail should I check? Select files and specify what you want to find.",
+        "Which source or detail should I check? Name a file, a timestamp or a detail.",
         status="clarify",
     ),
 )
 graph.add_node("unknown", unknown)
 graph.add_edge(START, "decide")
 graph.add_conditional_edges(
-    "decide", lambda s: s["route"], ["clear", "clarify", "search", "confirm", "model"]
+    "decide",
+    lambda s: s["route"],
+    ["clear", "clarify", "search", "confirm", "model", "unknown"],
 )
 graph.add_conditional_edges(
     "search", lambda s: s["route"], {"done": END, "unknown": "unknown"}
