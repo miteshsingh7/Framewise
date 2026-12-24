@@ -18,7 +18,7 @@ KINDS = {
 CLOCK = re.compile(r"\b(?:(\d+):([0-5]\d)|(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?))\b")
 COLORS = set("red orange yellow green teal blue purple pink white gray black".split())
 FOLLOW = re.compile(
-    r"\b(it|its|that|then|there|after|later|earlier|end|before|same|beginning|start|instead)\b|^(and|what about|how about)\b"
+    r"\b(it|its|that|then|there|after|later|earlier|end|before|beginning|start|instead)\b|^(and|what about|how about)\b"
 )
 # These words describe the request, not the text to look for.
 FILLER = set(

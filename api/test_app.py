@@ -439,14 +439,22 @@ def test_printed_fields_and_comparison(client):
     assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], 4)]
     result = ask("When does platform 4 appear last?")
     assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], 0)]
+    # A cross-file "same" comparison after a single-source turn must inspect all files.
+    result = ask("Are the platforms the same?")
+    assert "differ" in result["answer"], result
+    assert {(r["id"], r["t"]) for r in result["refs"]} == {
+        (ids["image"], None),
+        (ids["video"], 0),
+        (ids["video"], 4),
+    }
     result = ask("What is the ticket's platform?")
     assert "Platform 4" in result["answer"]
     assert [r["id"] for r in result["refs"]] == [ids["image"]]
+    result = ask("Are the platforms the same?")
+    assert "differ" in result["answer"], result
+    assert {r["id"] for r in result["refs"]} == {ids["image"], ids["video"]}
     result = ask("What's the destination?")
     assert "Brighton" in result["answer"] and "Likely" in result["answer"]
-    result = ask("Are the platforms the same?")
-    assert "differ" in result["answer"]
-    assert {r["id"] for r in result["refs"]} == {ids["image"], ids["video"]}
     assert ask("Which files show platform 9?")["status"] == "unknown"
 
 
