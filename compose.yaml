@@ -1,0 +1,29 @@
+services:
+  mongo:
+    image: mongo:7
+    volumes: [database:/data/db]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 4s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+  api:
+    build: ./api
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes: [media:/data, "./samples:/samples:ro"]
+    ports: ["127.0.0.1:8123:8000"]
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_started
+  web:
+    build: ./web
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [api]
+volumes:
+  database:
+  media:
