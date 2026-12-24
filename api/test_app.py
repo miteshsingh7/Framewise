@@ -352,3 +352,92 @@ def test_upgrade_missing_video_metadata(client):
     assert upgraded["until"] == upgraded["duration"] == 8
     assert upgraded["size"] == len(data)
     assert (folder / "original").read_bytes() == data
+
+
+def test_time_boundaries_and_event_duration(client):
+    media = client.post("/examples").json()
+    ids = {item["kind"]: item["id"] for item in media}
+
+    def ask(question, kind):
+        return (
+            client.post("/ask", json={"question": question, "ids": [ids[kind]]})
+            .raise_for_status()
+            .json()
+        )
+
+    for question, expected, at in [
+        ("What color is the video before 00:04?", "green", 0),
+        ("What color is the video at 00:04?", "red", 4),
+        ("What color is the video after 00:02?", "red", 4),
+        ("When does platform 7 first appear?", "Platform 7", 4),
+    ]:
+        result = ask(question, "video")
+        assert expected in result["answer"], result
+        assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], at)]
+    for question in [
+        "What color is the video before 00:00?",
+        "What color is the video after 00:08?",
+        "What color is the video between 00:02 and 00:06?",
+    ]:
+        assert ask(question, "video")["status"] == "unknown"
+    assert (
+        "Platform 4" in ask("What platform is shown on the ticket?", "image")["answer"]
+    )
+    assert "8 seconds" in ask("How long is the recording?", "audio")["answer"]
+    for question in [
+        "How long does the horn last?",
+        "What is the duration of the speech?",
+    ]:
+        result = ask(question, "audio")
+        assert result["status"] == "unknown" and not result["refs"]
+
+
+def test_printed_fields_and_comparison(client):
+    files = client.post("/examples").json()
+    ids = {f["kind"]: f["id"] for f in files}
+
+    def ask(q):
+        return (
+            client.post("/ask", json={"question": q, "ids": list(ids.values())})
+            .raise_for_status()
+            .json()
+        )
+
+    ticket = ask("What platform is shown on the ticket?")
+    assert "Platform 4" in ticket["answer"]
+    assert [r["id"] for r in ticket["refs"]] == [ids["image"]]
+    result = ask("What is the destination?")
+    assert "Brighton" in result["answer"] and "Likely" in result["answer"]
+    assert {r["id"] for r in result["refs"]} == {ids["image"], ids["video"]}
+    for when, number, t, summary in [
+        ("first", "4", 0, "match"),
+        ("final", "7", 4, "differ"),
+    ]:
+        result = ask(f"Do the ticket and the {when} video frame agree on the platform?")
+        assert (
+            summary in result["answer"]
+            and "Platform 4" in result["answer"]
+            and f"Platform {number}" in result["answer"]
+        ), result
+        assert {(r["id"], r["t"]) for r in result["refs"]} == {
+            (ids["image"], None),
+            (ids["video"], t),
+        }
+    result = ask("When does platform 7 first appear?")
+    assert [(r["id"], r["t"]) for r in result["refs"]] == [(ids["video"], 4)]
+    assert ask("Which files show platform 9?")["status"] == "unknown"
+
+
+def test_unseen_and_conflicting_labels():
+    from fields import extract
+
+    assert extract("Destination: New York Gate B12", "destination") == (
+        "New York",
+        False,
+    )
+    assert extract("Western Rail Leeds Platform 12", "destination") == ("Leeds", True)
+    assert extract("Gate B12", "gate") == ("B12", False)
+    assert extract("Track 10B", "track") == ("10B", False)
+    assert extract("Platform 1 Platform 2", "platform") is None
+    assert extract("Central Rail Delayed Platform 4", "destination") is None
+    assert extract("Platform 4", "destination") is None

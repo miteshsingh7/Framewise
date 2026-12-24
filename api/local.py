@@ -7,6 +7,7 @@ replace one without accidentally reusing a previous timestamp or search term.
 import re
 from pathlib import Path
 
+from fields import COMPARISON, extract, requested_field
 from media import WINDOW
 
 KINDS = {
@@ -24,7 +25,7 @@ FILLER = set(
     """a an is are were was do does can could would you please me i in on at of the with to from
 for and or by there this these those my its it that what which where when how any all both across each other
 files file sources source media visible written printed displayed read reads say says saying words word
-text texts mention mentions show shows showing contain contains appear appears see seen find search look
+text texts mention mentions show shows showing shown contain contains appear appears see seen find search look
 locate tell list give time timestamp timestamps did during as have has get out near first last final beginning
 end start later earlier after before then about instead compare comparison different difference differences
 changes change changed between summarize summarise describe happens happen happened here on-screen
@@ -67,7 +68,8 @@ def scope(files, q, previous):
         elif (
             len(stem) > 2
             and stems.count(stem) == 1
-            and (not explicit or f["kind"] in explicit)
+            and (not explicit or f["kind"] in explicit or COMPARISON.search(q))
+            and stem not in {"platform", "gate", "track", "destination"}
             and stem not in FILLER
             and re.search(r"\b" + re.escape(stem) + r"\b", q)
         ):
@@ -91,7 +93,13 @@ def scope(files, q, previous):
         # A video may contain the only soundtrack in the selection.
         if not any(f["kind"] == "audio" for f in files):
             kinds.append("video")
+    # A ticket can be an image even when the filename is unrelated.
+    if re.search(r"\bticket\b", q) and COMPARISON.search(q) and "video" in kinds:
+        kinds.append("image")
+        q = re.sub(r"\bticket\b", " ", q)
     if kinds or named:
+        if COMPARISON.search(q) and not set(kinds).issubset({f["kind"] for f in files}):
+            return [], q
         files = [f for f in files if f["kind"] in kinds or f in named]
     elif (
         previous
@@ -132,13 +140,31 @@ def terms_for(q):
     return set(re.findall(r"\w+", CLOCK.sub("", q))) - FILLER
 
 
+OCCURRENCE = re.compile(
+    r"\b(first|last)\b(?=.*\b(?:appear|appears|appeared|seen|shown|displayed|occurrence)\b)|\b(first|last)\s+time\b"
+)
+
+
 def moments(f, q):
     rows = [r for r in f["rows"] if "frame" in r]
     second = timestamp(q)
     if second is not None:
-        if f["kind"] != "video" or second >= f.get("until", WINDOW):
+        # A range requires its own comparison, not a single timestamp.
+        if len(CLOCK.findall(q)) != 1:
             return []
+        if f["kind"] != "video":
+            return []
+        end = f.get("until", WINDOW)
+        if second > end or (second == end and not re.search(r"\bbefore\b", q)):
+            return []
+        if re.search(r"\bbefore\b", q):
+            return [r for r in rows if r["t"] < second][-1:]
+        if re.search(r"\bafter\b", q):
+            return [r for r in rows if r["t"] > second][:1]
         return [r for r in rows if r["t"] <= second][-1:]
+    if OCCURRENCE.search(q):
+        # Match the content before choosing its first or last appearance.
+        return rows if f["kind"] == "video" else []
     if re.search(r"\b(last|end|later|finally|final|after)\b", q):
         if (f.get("duration") or 0) > WINDOW:
             return []
@@ -150,8 +176,22 @@ def moments(f, q):
 
 def measurements(files, intent, q):
     if intent == "duration":
+        # Container metadata cannot measure an event within a recording.
+        if terms_for(q) - {
+            "duration",
+            "length",
+            "long",
+            "total",
+            "full",
+            "entire",
+            "runtime",
+            "run",
+            "seconds",
+            "minutes",
+        }:
+            return []
         return [
-            (f, {"t": 0}, f"Duration: {f['duration']:g} seconds.")
+            (f, {"t": 0}, f"File duration: {f['duration']:g} seconds.")
             for f in files
             if f.get("duration")
         ]
@@ -170,7 +210,10 @@ def measurements(files, intent, q):
 
 
 def visual_matches(files, intent, q):
+    occurrence = OCCURRENCE.search(q)
     terms = terms_for(q)
+    if occurrence:
+        terms -= {"appeared", "occurrence"}
     hue = terms & COLORS
     if "color" == intent and terms - hue:
         # A whole-frame statistic cannot establish an object's color.
@@ -191,7 +234,10 @@ def visual_matches(files, intent, q):
         return []
     results = []
     for f in files:
-        for r in moments(f, q):
+        rows = moments(f, q)
+        if occurrence and occurrence[0].startswith("last"):
+            rows = rows[::-1]
+        for r in rows:
             text = normalize(r["text"])
             words = set(re.findall(r"\w+", text.lower()))
             if not terms.issubset(words):
@@ -207,7 +253,52 @@ def visual_matches(files, intent, q):
             else:
                 continue
             results.append((f, r, detail))
+            if occurrence:
+                break
     return results
+
+
+def field_answer(files, query, field):
+    """Quote the source next to each value. Compare only complete evidence."""
+    compare = bool(COMPARISON.search(query))
+    sources = [f for f in files if f["kind"] != "audio"]
+    evidence = []
+    for f in sources:
+        # A time qualifier in a comparison applies to the moving source.
+        rows = moments(f, "" if compare and f["kind"] == "image" else query)
+        if compare and not rows:
+            return {"route": "unknown"}
+        for row in rows:
+            text = normalize(row["text"])
+            found = extract(text, field)
+            if found:
+                value, inferred = found
+                label = f["name"] + (
+                    f" · {row['t']:g}s" if f["kind"] == "video" else ""
+                )
+                detail = f"{'Likely ' if inferred else ''}{field.title()} {value}"
+                evidence.append(
+                    (ref(f, row), value.casefold(), f"{label}  —  {detail}. “{text}”")
+                )
+            elif compare:
+                return {"route": "unknown"}
+    if not evidence or (compare and (len(evidence) < 2 or len(evidence) > 12)):
+        return {"route": "unknown"}
+    lines = [line for _, _, line in evidence[:12]]
+    if compare:
+        same = len({value for _, value, _ in evidence}) == 1
+        lines.insert(0, f"The {field} values {'match' if same else 'differ'}.")
+    if len(evidence) > 12:
+        lines.append("Showing the first 12 matches.")
+    return {
+        "result": {
+            "answer": "\n".join(lines),
+            "refs": [r for r, _, _ in evidence[:12]],
+            "status": "answer",
+            "intent": "read",
+        },
+        "route": "done",
+    }
 
 
 def search(s):
@@ -216,6 +307,13 @@ def search(s):
     files, query = scope(s["files"], q, previous)
     if not files:
         return {"route": "unknown"}
+    field = requested_field(terms_for(query))
+    if (
+        field
+        and not OCCURRENCE.search(query)
+        and not re.search(r'["“]|\b(colou?rs?|mention|contains?|changes?)\b', query)
+    ):
+        return field_answer(files, query, field)
     intent = classify(query, previous)
     if intent in ("duration", "peak") and timestamp(query) is not None:
         return {"route": "unknown"}

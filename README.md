@@ -52,4 +52,4 @@ Run `docker compose exec -T api pytest -qs` for the repeatable evaluation. See [
 
 This is a single trusted workspace without user authentication. Keep the ports on loopback. The UI restores 80 recent turns. Use up to eight files per selection, 40 MiB each. Supported formats include JPEG, PNG, WebP, MP4, WebM, WAV, MP3, FLAC, OGG and M4A. Browser playback depends on codec support.
 
-Only the first minute of each clip is analyzed. Short events may be missed. Local mode uses measured features and keyword matching. It cannot transcribe speech or identify arbitrary objects. OCR can join words, and valid source IDs alone cannot guarantee a model’s interpretation.
+Only the first minute of each clip is analyzed. Short events may be missed. Local mode uses measured features, keyword matching and limited extraction of printed platform, gate, track and destination labels. Unlabeled rail destinations are marked as likely candidates. It cannot transcribe speech or identify arbitrary objects. OCR can join words, and valid source IDs alone cannot guarantee a model’s interpretation.

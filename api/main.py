@@ -266,7 +266,7 @@ def ask(q: Query, local: local_header):
     )
     key = (
         db.name
-        + ":v4:"
+        + ":v5:"
         + digest(
             json.dumps(
                 [q.question, q.ids, q.cloud, context, str(revision)], sort_keys=True
